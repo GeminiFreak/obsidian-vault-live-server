@@ -22,6 +22,10 @@ A lightweight, dependency-free Obsidian desktop plugin that serves your live Obs
 3. Place both `manifest.json` and `main.js` inside that folder.
 4. Open Obsidian **Settings -> Community plugins**, click the **Reload plugins** icon, and enable **Vault Live Server**.
 
+## Future Updates Include
+1. VR-video Support for video & Player above 1080p (LAN)
+2. Path Traversal Guard & Other Security Features for LAN / Networking / CLoud
+
 ## Configuration
 
 Open **Settings -> Vault Live Server** in Obsidian to customize:
