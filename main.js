@@ -40,6 +40,29 @@ const MIME_TYPES = {
   '.otf': 'font/otf'
 };
 
+function isPathInsideRoot(rootPath, candidatePath) {
+  let resolvedRoot = path.resolve(rootPath);
+  let resolvedCandidate = path.resolve(candidatePath);
+  if (process.platform === 'win32') {
+    resolvedRoot = resolvedRoot.toLowerCase();
+    resolvedCandidate = resolvedCandidate.toLowerCase();
+  }
+
+  const relative = path.relative(resolvedRoot, resolvedCandidate);
+  return relative !== '' && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
+}
+
+function resolveSafeVaultPath(basePath, relPath) {
+  if (typeof relPath !== 'string' || relPath.includes('\0')) return null;
+
+  const normalized = relPath.replace(/\\/g, '/');
+  const relative = normalized.replace(/^\/+/, '');
+  if (normalized.startsWith('//') || /^[a-z]:/i.test(relative)) return null;
+
+  const fullPath = path.resolve(basePath, relative);
+  return isPathInsideRoot(basePath, fullPath) ? fullPath : null;
+}
+
 class VaultLiveServerPlugin extends Plugin {
   async onload() {
     await this.loadSettings();
@@ -209,8 +232,22 @@ class VaultLiveServerPlugin extends Plugin {
   async handleRequest(req, res) {
     if (!this.checkBasicAuth(req, res)) return;
 
-    const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-    const pathname = decodeURIComponent(parsedUrl.pathname);
+    let pathname;
+    try {
+      // Keep the original path so URL parsing cannot hide dot segments.
+      let requestPath = req.url;
+      if (!requestPath.startsWith('/')) {
+        const parsedUrl = new URL(requestPath);
+        const authority = requestPath.match(/^https?:\/\/[^/\\?#]+/i);
+        requestPath = authority ? requestPath.slice(authority[0].length) : parsedUrl.pathname;
+      }
+      pathname = decodeURIComponent(requestPath.split(/[?#]/, 1)[0] || '/');
+      if (req.url.includes('\0') || pathname.includes('\0')) throw new URIError();
+    } catch {
+      res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Bad Request');
+      return;
+    }
 
     if (pathname.startsWith('/_vault/')) {
       const relPath = pathname.slice('/_vault/'.length);
@@ -232,7 +269,13 @@ class VaultLiveServerPlugin extends Plugin {
       return;
     }
 
-    const strippedPath = pathname.replace(/^\/+/, '');
+    if (!resolveSafeVaultPath(this.getVaultBasePath(), pathname)) {
+      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Forbidden');
+      return;
+    }
+
+    const strippedPath = path.posix.normalize(pathname).replace(/^\/+/, '');
     const exactAbstractFile = this.app.vault.getAbstractFileByPath(strippedPath);
     if (exactAbstractFile instanceof TFile && exactAbstractFile.extension.toLowerCase() !== 'md') {
       return this.serveVaultFile(exactAbstractFile.path, req, res);
@@ -272,18 +315,35 @@ class VaultLiveServerPlugin extends Plugin {
     ) || null;
   }
 
-  serveVaultFile(relPath, req, res) {
+  async serveVaultFile(relPath, req, res) {
     const basePath = this.getVaultBasePath();
-    const safeRelPath = relPath.replace(/^\/+/, '');
-    const fullPath = path.resolve(basePath, safeRelPath);
+    const fullPath = resolveSafeVaultPath(basePath, relPath);
 
-    if (!fullPath.startsWith(path.resolve(basePath))) {
+    if (!fullPath) {
       res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('Forbidden');
       return;
     }
 
-    fs.stat(fullPath, (err, stats) => {
+    let realBase;
+    let realTarget;
+    try {
+      realBase = await fs.promises.realpath(path.resolve(basePath));
+      realTarget = await fs.promises.realpath(fullPath);
+    } catch (err) {
+      const missing = err.code === 'ENOENT' || err.code === 'ENOTDIR';
+      res.writeHead(missing ? 404 : 403, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end(missing ? 'File not found' : 'Forbidden');
+      return;
+    }
+
+    if (!isPathInsideRoot(realBase, realTarget)) {
+      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Forbidden');
+      return;
+    }
+
+    fs.stat(realTarget, (err, stats) => {
       if (err || !stats.isFile()) {
         res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('File not found');
@@ -317,7 +377,7 @@ class VaultLiveServerPlugin extends Plugin {
           'Cache-Control': 'no-cache'
         });
 
-        const stream = fs.createReadStream(fullPath, { start, end });
+        const stream = fs.createReadStream(realTarget, { start, end });
         stream.on('error', () => {
           if (!res.headersSent) res.writeHead(500);
           res.end();
@@ -331,7 +391,7 @@ class VaultLiveServerPlugin extends Plugin {
           'Cache-Control': 'no-cache'
         });
 
-        const stream = fs.createReadStream(fullPath);
+        const stream = fs.createReadStream(realTarget);
         stream.on('error', () => {
           if (!res.headersSent) res.writeHead(500);
           res.end();
@@ -436,7 +496,7 @@ class VaultLiveServerPlugin extends Plugin {
 
   rewriteDomElements(container, sourcePath) {
     const basePath = this.getVaultBasePath();
-    const normalizedBase = basePath.replace(/\\/g, '/').replace(/\/+$/, '');
+    const normalizedBase = path.resolve(basePath);
 
     // 1. Rewrite internal wikilinks
     const internalLinks = container.querySelectorAll('a.internal-link');
@@ -589,27 +649,29 @@ class VaultLiveServerPlugin extends Plugin {
       return null;
     }
 
-    if (rawUrl.startsWith('app://')) {
-      try {
+    try {
+      if (rawUrl.startsWith('app://')) {
         const parsed = new URL(rawUrl);
         let fsPath = decodeURIComponent(parsed.pathname);
         if (/^\/[a-zA-Z]:\//.test(fsPath)) {
           fsPath = fsPath.slice(1);
         }
         const normalizedFs = fsPath.replace(/\\/g, '/');
-        if (normalizedFs.toLowerCase().startsWith(normalizedBase.toLowerCase() + '/')) {
-          const relPath = normalizedFs.slice(normalizedBase.length + 1);
-          return '/_vault/' + relPath.split('/').map(encodeURIComponent).join('/');
+        if (normalizedFs.includes('\0') || !path.isAbsolute(normalizedFs) || !isPathInsideRoot(normalizedBase, normalizedFs)) {
+          return null;
         }
-      } catch (_) {}
-    }
+        const relPath = path.relative(normalizedBase, normalizedFs);
+        return '/_vault/' + relPath.split(path.sep).map(encodeURIComponent).join('/');
+      }
 
-    const withoutQuery = rawUrl.split('?')[0];
-    const withoutHash = withoutQuery.split('#')[0];
-    const cleanRel = decodeURIComponent(withoutHash);
-    const dest = this.app.metadataCache.getFirstLinkpathDest(cleanRel, sourcePath);
-    if (dest instanceof TFile) {
-      return '/_vault/' + dest.path.split('/').map(encodeURIComponent).join('/');
+      const cleanRel = decodeURIComponent(rawUrl.split(/[?#]/, 1)[0]);
+      if (cleanRel.includes('\0')) return null;
+      const dest = this.app.metadataCache.getFirstLinkpathDest(cleanRel, sourcePath);
+      if (dest instanceof TFile && resolveSafeVaultPath(normalizedBase, dest.path)) {
+        return '/_vault/' + dest.path.split('/').map(encodeURIComponent).join('/');
+      }
+    } catch (err) {
+      if (!(err instanceof URIError) && err.code !== 'ERR_INVALID_URL') throw err;
     }
 
     return null;
@@ -873,7 +935,7 @@ class VaultLiveServerPlugin extends Plugin {
 
   collectStylesAndClasses(file) {
     const basePath = this.getVaultBasePath();
-    const normalizedBase = basePath.replace(/\\/g, '/').replace(/\/+$/, '');
+    const normalizedBase = path.resolve(basePath);
     const obsidianDir = path.join(basePath, '.obsidian');
 
     const htmlClasses = document.documentElement.className || '';
@@ -1586,4 +1648,6 @@ class VaultLiveServerSettingTab extends PluginSettingTab {
   }
 }
 
+VaultLiveServerPlugin.isPathInsideRoot = isPathInsideRoot;
+VaultLiveServerPlugin.resolveSafeVaultPath = resolveSafeVaultPath;
 module.exports = VaultLiveServerPlugin;
